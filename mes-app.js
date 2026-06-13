@@ -222,6 +222,7 @@
   let state = loadState();
   let toastTimer = null;
   const selectedIds = new Set();
+  let reportDetailOrderId = presetOrderId || '';
 
   function saveState() {
     try {
@@ -302,7 +303,7 @@
 
   function getBadgeClass(status) {
     if (['生产中', '运行中', '处理中', '执行中', '运输中', '在岗'].includes(status)) return 'running';
-    if (['已完成', '合格', '正常', '已下发', '已绑定', '已签收', '生效中'].includes(status)) return 'done';
+    if (['已完成', '合格', '正常', '已下发', '已绑定', '已签收', '生效中', '有效'].includes(status)) return 'done';
     if (['待开工', '待机', '待排产', '待执行', '待响应', '待出库', '待检'].includes(status)) return 'pending';
     if (['维护中', '培训中', '换型中', '待复判', '让步接收', '待审批'].includes(status)) return 'warning';
     if (['故障', '不合格', '预警', '休假'].includes(status)) return 'danger';
@@ -638,20 +639,61 @@
     );
   }
 
+  function getReportsForScope(orderId) {
+    return state.reports.filter((item) => !orderId || item.orderId === orderId);
+  }
+
+  function findLatestValidReport(orderId) {
+    return state.reports.find((item) => !item.voided && (!orderId || item.orderId === orderId));
+  }
+
+  function renderOrderReportSummary(order) {
+    const reports = getReportsForScope(order.id);
+    const validCount = reports.filter((item) => !item.voided).length;
+    const voidedCount = reports.length - validCount;
+    return `
+      <div class="list-card report-summary">
+        <div class="list-top">
+          <div>
+            <strong>${e(order.orderNo)}</strong>
+            <small>${e(order.productName)} · ${e(order.line)} · ${e(order.operator)}</small>
+          </div>
+          ${badge(order.status)}
+        </div>
+        <div class="row-line"><span>计划 ${order.planQty} · 完成 ${order.completedQty} · 良品 ${order.goodQty} · 不良 ${order.defectQty}</span><strong>${order.progress}%</strong></div>
+        <div class="progress"><div style="width:${order.progress}%"></div></div>
+        <div class="row-line"><span>良率 ${formatRate(order)} · 有效报工 ${validCount} 条 · 已撤销 ${voidedCount} 条</span><span>更新 ${e(order.lastUpdate)}</span></div>
+      </div>
+    `;
+  }
+
   function renderReport() {
-    const rows = state.reports.slice(0, 10).map((item) => {
+    const scopeOrderId = reportDetailOrderId && getOrderById(reportDetailOrderId) ? reportDetailOrderId : '';
+    const scopeOrder = scopeOrderId ? getOrderById(scopeOrderId) : null;
+    const isAllScope = !scopeOrder;
+    const scopedReports = isAllScope ? state.reports.slice(0, 10) : getReportsForScope(scopeOrderId);
+    const latestValid = findLatestValidReport(scopeOrderId);
+
+    const detailRows = scopedReports.length ? scopedReports.map((item) => {
       const order = getOrderById(item.orderId);
+      const statusLabel = item.voided ? '已撤销' : '有效';
       return `
-        <tr>
+        <tr class="${item.voided ? 'voided-row' : ''}">
           <td>${e(item.time)}</td>
-          <td>${e(order ? order.orderNo : item.orderId)}</td>
+          ${isAllScope ? `<td>${e(order ? order.orderNo : item.orderId)}</td>` : ''}
           <td>${item.output}</td>
           <td>${item.goodQty}</td>
           <td>${item.defectQty}</td>
           <td>${item.hours}h</td>
+          <td>${badge(statusLabel)}</td>
         </tr>
       `;
-    }).join('');
+    }).join('') : `<tr><td colspan="${isAllScope ? 7 : 6}"><div class="empty">${isAllScope ? '暂无报工记录' : '该工单暂无报工记录'}</div></td></tr>`;
+
+    const detailDesc = isAllScope
+      ? '选择工单可查看单个工单的报工明细，并撤销其最近一条有效报工'
+      : '查看该工单全部报工，可撤销最近一条有效报工';
+    const undoLabel = isAllScope ? '撤销最近一条报工' : '撤销该工单最近报工';
 
     return twoColumn(
       sectionCard(
@@ -671,13 +713,21 @@
         `
       ),
       sectionCard(
-        '最近报工记录',
-        '最近 10 条报工实时更新',
+        '报工明细与撤销',
+        detailDesc,
         `
+          <div class="toolbar-row">
+            <select id="reportOrderFilter">
+              <option value="">全部工单</option>
+              ${state.orders.map((item) => `<option value="${item.id}" ${item.id === scopeOrderId ? 'selected' : ''}>${e(item.orderNo)} · ${e(item.productName)}</option>`).join('')}
+            </select>
+            <button class="primary-btn" id="undoReportBtn" type="button" data-undo-report="${latestValid ? latestValid.id : ''}" ${latestValid ? '' : 'disabled'}>${undoLabel}</button>
+          </div>
+          ${scopeOrder ? renderOrderReportSummary(scopeOrder) : ''}
           <div class="table-wrap">
             <table>
-              <thead><tr><th>时间</th><th>工单</th><th>产出</th><th>良品</th><th>不良</th><th>工时</th></tr></thead>
-              <tbody>${rows}</tbody>
+              <thead><tr><th>时间</th>${isAllScope ? '<th>工单</th>' : ''}<th>产出</th><th>良品</th><th>不良</th><th>工时</th><th>状态</th></tr></thead>
+              <tbody>${detailRows}</tbody>
             </table>
           </div>
         `
@@ -1278,6 +1328,9 @@
 
   function bindReport() {
     const form = document.getElementById('reportForm');
+    const orderFilter = document.getElementById('reportOrderFilter');
+    const undoBtn = document.getElementById('undoReportBtn');
+
     form?.addEventListener('submit', (event) => {
       event.preventDefault();
       const formData = new FormData(form);
@@ -1290,12 +1343,33 @@
         showToast('请选择有效工单');
         return;
       }
+      if (output <= 0 || goodQty < 0 || defectQty < 0) {
+        showToast('产出需大于 0，良品与不良不能为负数');
+        return;
+      }
       if (goodQty + defectQty !== output) {
         showToast('良品与不良之和必须等于本次产出');
         return;
       }
-      order.completedQty = Math.min(order.planQty, order.completedQty + output);
-      order.goodQty = Math.min(order.completedQty, order.goodQty + goodQty);
+      const remaining = order.planQty - order.completedQty;
+      if (remaining <= 0) {
+        showToast('该工单已达计划数量，无法继续报工');
+        return;
+      }
+      if (output > remaining) {
+        showToast('本次产出超过计划剩余 ' + remaining + ' 件，请核对');
+        return;
+      }
+      const revert = {
+        completedQty: order.completedQty,
+        goodQty: order.goodQty,
+        defectQty: order.defectQty,
+        progress: order.progress,
+        status: order.status,
+        lastUpdate: order.lastUpdate
+      };
+      order.completedQty += output;
+      order.goodQty += goodQty;
       order.defectQty += defectQty;
       order.progress = Math.min(100, Math.round((order.completedQty / order.planQty) * 100));
       order.status = order.completedQty >= order.planQty ? '已完成' : '生产中';
@@ -1309,11 +1383,58 @@
         defectQty,
         hours: Number(formData.get('hours')) || 0,
         operator: formData.get('operator') || '未填写',
-        remark: formData.get('remark') || ''
+        remark: formData.get('remark') || '',
+        voided: false,
+        revert
       });
-      addTimeline(order.orderNo + ' 新增报工 ' + output + ' 件');
+      reportDetailOrderId = orderId;
+      addTimeline(order.orderNo + ' 新增报工 ' + output + ' 件，完成数更新为 ' + order.completedQty);
       commit('报工提交成功');
     });
+
+    orderFilter?.addEventListener('change', (event) => {
+      reportDetailOrderId = event.target.value;
+      renderCurrentPage();
+    });
+
+    undoBtn?.addEventListener('click', () => {
+      undoReportById(undoBtn.dataset.undoReport || '');
+    });
+  }
+
+  function undoReportById(reportId) {
+    if (!reportId) {
+      showToast('没有可撤销的有效报工记录');
+      return;
+    }
+    const report = state.reports.find((item) => item.id === reportId);
+    if (!report || report.voided) {
+      showToast('没有可撤销的有效报工记录');
+      return;
+    }
+    const order = getOrderById(report.orderId);
+    if (!order) {
+      showToast('未找到该报工关联的工单');
+      return;
+    }
+    if (report.revert) {
+      order.completedQty = report.revert.completedQty;
+      order.goodQty = report.revert.goodQty;
+      order.defectQty = report.revert.defectQty;
+      order.progress = report.revert.progress;
+      order.status = report.revert.status;
+    } else {
+      order.completedQty = Math.max(0, order.completedQty - report.output);
+      order.goodQty = Math.max(0, order.goodQty - report.goodQty);
+      order.defectQty = Math.max(0, order.defectQty - report.defectQty);
+      order.progress = order.planQty ? Math.min(100, Math.round((order.completedQty / order.planQty) * 100)) : 0;
+      order.status = order.completedQty >= order.planQty ? '已完成' : (order.completedQty > 0 ? '生产中' : '待开工');
+    }
+    order.lastUpdate = nowTime();
+    state.reports = state.reports.map((item) => (item.id === reportId ? { ...item, voided: true, voidedTime: nowTime() } : item));
+    reportDetailOrderId = order.id;
+    addTimeline(order.orderNo + ' 撤销报工 ' + report.output + ' 件，完成数回滚为 ' + order.completedQty);
+    commit('已撤销最近一条报工');
   }
 
   function bindQuality() {
@@ -1873,6 +1994,13 @@
         border-bottom: 1px solid #eef3f8;
         vertical-align: top;
       }
+      .voided-row td {
+        color: var(--subtle);
+        text-decoration: line-through;
+        background: #fbfdff;
+      }
+      .voided-row .badge { text-decoration: none; }
+      .report-summary { margin-bottom: 16px; }
       .batch-checkbox {
         width: 18px;
         height: 18px;
