@@ -222,6 +222,7 @@
   let state = loadState();
   let toastTimer = null;
   const selectedIds = new Set();
+  let reportDetailOrderId = '';
 
   function saveState() {
     try {
@@ -232,6 +233,7 @@
   function resetState() {
     state = createDefaultState();
     selectedIds.clear();
+    reportDetailOrderId = '';
     saveState();
     renderCurrentPage();
     showToast('已恢复演示数据');
@@ -316,6 +318,66 @@
   function addTimeline(text) {
     state.timeline.unshift({ time: nowTime(), text });
     state.timeline = state.timeline.slice(0, 10);
+  }
+
+  function getActiveReports() {
+    return state.reports.filter(function (r) { return !r.revoked; });
+  }
+
+  function getLatestActiveReport() {
+    return state.reports.find(function (r) { return !r.revoked; }) || null;
+  }
+
+  function getReportsByOrder(orderId) {
+    if (!orderId) return [];
+    return state.reports.filter(function (r) { return r.orderId === orderId; });
+  }
+
+  function undoLastReport() {
+    var report = getLatestActiveReport();
+    if (!report) {
+      showToast('没有可撤销的报工记录');
+      return;
+    }
+
+    var order = getOrderById(report.orderId);
+    if (!order) {
+      showToast('关联工单不存在，无法撤销');
+      return;
+    }
+
+    var newCompletedQty = order.completedQty - report.output;
+    var newGoodQty = order.goodQty - report.goodQty;
+    var newDefectQty = order.defectQty - report.defectQty;
+
+    if (newCompletedQty < 0 || newGoodQty < 0 || newDefectQty < 0) {
+      showToast('撤销会导致数量异常，无法执行');
+      return;
+    }
+
+    order.completedQty = newCompletedQty;
+    order.goodQty = newGoodQty;
+    order.defectQty = newDefectQty;
+
+    order.progress = order.planQty > 0
+      ? Math.min(100, Math.round((order.completedQty / order.planQty) * 100))
+      : 0;
+
+    if (order.completedQty >= order.planQty) {
+      order.status = '已完成';
+    } else if (order.completedQty > 0) {
+      order.status = '生产中';
+    } else {
+      order.status = '待开工';
+    }
+
+    order.lastUpdate = nowTime();
+
+    report.revoked = true;
+    report.revokedAt = nowTime();
+
+    addTimeline(order.orderNo + ' 撤销报工 ' + report.output + ' 件（' + report.id + '）');
+    commit('已撤销报工 ' + report.id);
   }
 
   function showToast(message) {
@@ -639,48 +701,101 @@
   }
 
   function renderReport() {
-    const rows = state.reports.slice(0, 10).map((item) => {
-      const order = getOrderById(item.orderId);
-      return `
-        <tr>
-          <td>${e(item.time)}</td>
-          <td>${e(order ? order.orderNo : item.orderId)}</td>
-          <td>${item.output}</td>
-          <td>${item.goodQty}</td>
-          <td>${item.defectQty}</td>
-          <td>${item.hours}h</td>
-        </tr>
-      `;
+    var latestReport = getLatestActiveReport();
+    var recentRows = getActiveReports().slice(0, 10).map(function (item) {
+      var order = getOrderById(item.orderId);
+      var isLatest = latestReport && item.id === latestReport.id;
+      return '<tr>' +
+        '<td>' + e(item.time) + '</td>' +
+        '<td>' + e(order ? order.orderNo : item.orderId) + '</td>' +
+        '<td>' + e(item.output) + '</td>' +
+        '<td>' + e(item.goodQty) + '</td>' +
+        '<td>' + e(item.defectQty) + '</td>' +
+        '<td>' + e(item.hours) + 'h</td>' +
+        '<td>' + (isLatest
+          ? '<button class="small-btn" data-action="undo-report" style="background:#fee2e2;color:#b91c1c;">撤销</button>'
+          : '') + '</td>' +
+        '</tr>';
     }).join('');
 
-    return twoColumn(
+    if (reportDetailOrderId && !getOrderById(reportDetailOrderId)) {
+      reportDetailOrderId = '';
+    }
+    var detailOrderId = reportDetailOrderId || (state.orders[0] ? state.orders[0].id : '');
+    var detailReports = getReportsByOrder(detailOrderId);
+    var activeDetailReports = detailReports.filter(function (r) { return !r.revoked; });
+
+    var detailSummary = activeDetailReports.length > 0 ? (
+      '<div class="batch-summary" style="margin-bottom:16px;">' +
+        '<div class="batch-summary-stats">' +
+          '<div class="batch-stat-item"><span class="batch-stat-label">报工次数</span><strong>' + activeDetailReports.length + '</strong></div>' +
+          '<div class="batch-stat-item"><span class="batch-stat-label">总产出</span><strong>' +
+            activeDetailReports.reduce(function (s, r) { return s + r.output; }, 0) + '</strong></div>' +
+          '<div class="batch-stat-item"><span class="batch-stat-label">总良品</span><strong>' +
+            activeDetailReports.reduce(function (s, r) { return s + r.goodQty; }, 0) + '</strong></div>' +
+          '<div class="batch-stat-item"><span class="batch-stat-label">总不良</span><strong>' +
+            activeDetailReports.reduce(function (s, r) { return s + r.defectQty; }, 0) + '</strong></div>' +
+          '<div class="batch-stat-item"><span class="batch-stat-label">总工时</span><strong>' +
+            activeDetailReports.reduce(function (s, r) { return s + r.hours; }, 0) + 'h</strong></div>' +
+        '</div>' +
+      '</div>'
+    ) : '';
+
+    var detailRows = detailReports.length > 0 ? detailReports.map(function (item) {
+      var isRevoked = !!item.revoked;
+      var rowClass = isRevoked ? ' class="revoked-row"' : '';
+      return '<tr' + rowClass + '>' +
+        '<td>' + e(item.id) + '</td>' +
+        '<td>' + e(item.time) + (item.revokedAt ? '<br><small>撤销于 ' + e(item.revokedAt) + '</small>' : '') + '</td>' +
+        '<td>' + e(item.output) + '</td>' +
+        '<td>' + e(item.goodQty) + '</td>' +
+        '<td>' + e(item.defectQty) + '</td>' +
+        '<td>' + e(item.hours) + 'h</td>' +
+        '<td>' + e(item.operator) + '</td>' +
+        '<td>' + (isRevoked ? '<span class="badge warning">已撤销</span>' : '<span class="badge running">有效</span>') + '</td>' +
+        '</tr>';
+    }).join('') : '<tr><td colspan="8"><div class="empty">该工单暂无报工记录</div></td></tr>';
+
+    return (
+      twoColumn(
+        sectionCard(
+          '生产报工',
+          '选择工单后提交产量、良品、不良与工时',
+          '<form id="reportForm" class="form-grid">' +
+            '<div class="field"><label>关联工单</label><select name="orderId">' +
+              optionsFromOrders(presetOrderId || state.orders[0]?.id) + '</select></div>' +
+            '<div class="field"><label>本次产出</label><input name="output" type="number" min="1" value="120"></div>' +
+            '<div class="field"><label>良品数量</label><input name="goodQty" type="number" min="0" value="116"></div>' +
+            '<div class="field"><label>不良数量</label><input name="defectQty" type="number" min="0" value="4"></div>' +
+            '<div class="field"><label>报工工时</label><input name="hours" type="number" min="0.5" step="0.5" value="1.5"></div>' +
+            '<div class="field"><label>操作员</label><input name="operator" type="text" value="张晓峰"></div>' +
+            '<div class="field full"><label>备注</label><textarea name="remark" placeholder="填写换料、停机、异常处理等信息"></textarea></div>' +
+            '<div class="full button-row"><button class="primary-btn" type="submit">提交报工</button></div>' +
+          '</form>'
+        ),
+        sectionCard(
+          '最近报工记录',
+          '最近 10 条有效报工，可撤销最新一条',
+          '<div class="table-wrap"><table>' +
+            '<thead><tr><th>时间</th><th>工单</th><th>产出</th><th>良品</th><th>不良</th><th>工时</th><th>操作</th></tr></thead>' +
+            '<tbody>' + recentRows + '</tbody>' +
+          '</table></div>'
+        )
+      ) +
       sectionCard(
-        '生产报工',
-        '选择工单后提交产量、良品、不良与工时',
-        `
-          <form id="reportForm" class="form-grid">
-            <div class="field"><label>关联工单</label><select name="orderId">${optionsFromOrders(presetOrderId || state.orders[0]?.id)}</select></div>
-            <div class="field"><label>本次产出</label><input name="output" type="number" min="1" value="120"></div>
-            <div class="field"><label>良品数量</label><input name="goodQty" type="number" min="0" value="116"></div>
-            <div class="field"><label>不良数量</label><input name="defectQty" type="number" min="0" value="4"></div>
-            <div class="field"><label>报工工时</label><input name="hours" type="number" min="0.5" step="0.5" value="1.5"></div>
-            <div class="field"><label>操作员</label><input name="operator" type="text" value="张晓峰"></div>
-            <div class="field full"><label>备注</label><textarea name="remark" placeholder="填写换料、停机、异常处理等信息"></textarea></div>
-            <div class="full button-row"><button class="primary-btn" type="submit">提交报工</button></div>
-          </form>
-        `
-      ),
-      sectionCard(
-        '最近报工记录',
-        '最近 10 条报工实时更新',
-        `
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th>时间</th><th>工单</th><th>产出</th><th>良品</th><th>不良</th><th>工时</th></tr></thead>
-              <tbody>${rows}</tbody>
-            </table>
-          </div>
-        `
+        '按工单查看报工明细',
+        '选择工单查看该工单全部报工记录与汇总统计',
+        '<div class="form-grid" style="margin-bottom:16px;">' +
+          '<div class="field"><label>选择工单</label>' +
+            '<select id="reportDetailOrderSelect">' +
+              optionsFromOrders(detailOrderId) +
+            '</select></div>' +
+        '</div>' +
+        detailSummary +
+        '<div class="table-wrap"><table>' +
+          '<thead><tr><th>报工号</th><th>时间</th><th>产出</th><th>良品</th><th>不良</th><th>工时</th><th>操作员</th><th>状态</th></tr></thead>' +
+          '<tbody>' + detailRows + '</tbody>' +
+        '</table></div>'
       )
     );
   }
@@ -1277,15 +1392,15 @@
   }
 
   function bindReport() {
-    const form = document.getElementById('reportForm');
+    var form = document.getElementById('reportForm');
     form?.addEventListener('submit', (event) => {
       event.preventDefault();
-      const formData = new FormData(form);
-      const orderId = String(formData.get('orderId') || '');
-      const output = Number(formData.get('output')) || 0;
-      const goodQty = Number(formData.get('goodQty')) || 0;
-      const defectQty = Number(formData.get('defectQty')) || 0;
-      const order = getOrderById(orderId);
+      var formData = new FormData(form);
+      var orderId = String(formData.get('orderId') || '');
+      var output = Number(formData.get('output')) || 0;
+      var goodQty = Number(formData.get('goodQty')) || 0;
+      var defectQty = Number(formData.get('defectQty')) || 0;
+      var order = getOrderById(orderId);
       if (!order) {
         showToast('请选择有效工单');
         return;
@@ -1294,25 +1409,35 @@
         showToast('良品与不良之和必须等于本次产出');
         return;
       }
+      var prevCompleted = order.completedQty;
+      var prevGood = order.goodQty;
       order.completedQty = Math.min(order.planQty, order.completedQty + output);
       order.goodQty = Math.min(order.completedQty, order.goodQty + goodQty);
       order.defectQty += defectQty;
+      var actualOutput = order.completedQty - prevCompleted;
+      var actualGood = order.goodQty - prevGood;
       order.progress = Math.min(100, Math.round((order.completedQty / order.planQty) * 100));
       order.status = order.completedQty >= order.planQty ? '已完成' : '生产中';
       order.lastUpdate = nowTime();
       state.reports.unshift({
         id: generateId('R'),
         time: nowTime(),
-        orderId,
-        output,
-        goodQty,
-        defectQty,
+        orderId: orderId,
+        output: actualOutput,
+        goodQty: actualGood,
+        defectQty: defectQty,
         hours: Number(formData.get('hours')) || 0,
         operator: formData.get('operator') || '未填写',
         remark: formData.get('remark') || ''
       });
       addTimeline(order.orderNo + ' 新增报工 ' + output + ' 件');
       commit('报工提交成功');
+    });
+
+    var detailSelect = document.getElementById('reportDetailOrderSelect');
+    detailSelect?.addEventListener('change', function () {
+      reportDetailOrderId = detailSelect.value;
+      renderCurrentPage();
     });
   }
 
@@ -2023,11 +2148,43 @@
           align-items: flex-start;
         }
       }
+      .revoked-row td {
+        opacity: 0.45;
+        text-decoration: line-through;
+        text-decoration-color: var(--subtle);
+      }
+      .revoked-row td small {
+        text-decoration: none;
+        opacity: 0.8;
+      }
+      .revoked-row .badge {
+        text-decoration: none;
+      }
     `;
     document.head.appendChild(style);
   }
 
   injectStyles();
   renderShell();
+
+  document.getElementById('pageContent').addEventListener('click', function (event) {
+    if (pageKey !== 'report') return;
+    var target = event.target.closest('[data-action="undo-report"]');
+    if (!target) return;
+    event.preventDefault();
+    var report = getLatestActiveReport();
+    if (!report) {
+      showToast('没有可撤销的报工记录');
+      return;
+    }
+    var order = getOrderById(report.orderId);
+    var confirmText = '确认撤销报工 ' + report.id + '？\n' +
+      '工单：' + (order ? order.orderNo : report.orderId) + '\n' +
+      '产出：' + report.output + ' 件（良品 ' + report.goodQty + '，不良 ' + report.defectQty + '）';
+    if (window.confirm(confirmText)) {
+      undoLastReport();
+    }
+  });
+
   renderCurrentPage();
 })();
