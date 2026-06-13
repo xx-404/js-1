@@ -221,6 +221,7 @@
 
   let state = loadState();
   let toastTimer = null;
+  const selectedIds = new Set();
 
   function saveState() {
     try {
@@ -230,6 +231,7 @@
 
   function resetState() {
     state = createDefaultState();
+    selectedIds.clear();
     saveState();
     renderCurrentPage();
     showToast('已恢复演示数据');
@@ -259,6 +261,30 @@
 
   function getOrderById(id) {
     return state.orders.find((item) => item.id === id);
+  }
+
+  function getSelectedOrders() {
+    return Array.from(selectedIds).map((id) => getOrderById(id)).filter(Boolean);
+  }
+
+  function computeSelectedSummary() {
+    const orders = getSelectedOrders();
+    return {
+      count: orders.length,
+      totalPlan: orders.reduce((sum, item) => sum + item.planQty, 0),
+      totalCompleted: orders.reduce((sum, item) => sum + item.completedQty, 0),
+      totalGood: orders.reduce((sum, item) => sum + item.goodQty, 0),
+      lines: Array.from(new Set(orders.map((item) => item.line)))
+    };
+  }
+
+  function getFilteredOrders() {
+    const keyword = (state.filters.keyword || '').trim().toLowerCase();
+    return state.orders.filter((item) => {
+      const statusOk = state.filters.status === 'all' || item.status === state.filters.status;
+      const keywordOk = !keyword || item.orderNo.toLowerCase().includes(keyword) || item.productName.toLowerCase().includes(keyword);
+      return statusOk && keywordOk;
+    });
   }
 
   function getEquipmentById(id) {
@@ -498,15 +524,17 @@
   }
 
   function renderOrders() {
-    const keyword = (state.filters.keyword || '').trim().toLowerCase();
-    const filtered = state.orders.filter((item) => {
-      const statusOk = state.filters.status === 'all' || item.status === state.filters.status;
-      const keywordOk = !keyword || item.orderNo.toLowerCase().includes(keyword) || item.productName.toLowerCase().includes(keyword);
-      return statusOk && keywordOk;
-    });
+    const filtered = getFilteredOrders();
+
+    const hasSelection = selectedIds.size > 0;
+    const summary = hasSelection ? computeSelectedSummary() : null;
+    const selectedOrders = hasSelection ? getSelectedOrders() : [];
+    const startableCount = selectedOrders.filter((item) => item.status === '待开工').length;
+    const completableCount = selectedOrders.filter((item) => item.status !== '已完成').length;
 
     const rows = filtered.length ? filtered.map((order) => `
       <tr>
+        <td><input type="checkbox" class="batch-checkbox" data-order-checkbox="${order.id}" ${selectedIds.has(order.id) ? 'checked' : ''}></td>
         <td>${e(order.orderNo)}</td>
         <td>${e(order.productName)}<br><small>优先级：${e(order.priority)}</small></td>
         <td>${e(order.line)}</td>
@@ -522,7 +550,39 @@
           </div>
         </td>
       </tr>
-    `).join('') : '<tr><td colspan="8"><div class="empty">没有匹配的工单记录</div></td></tr>';
+    `).join('') : '<tr><td colspan="9"><div class="empty">没有匹配的工单记录</div></td></tr>';
+
+    const selectionSummary = hasSelection ? `
+      <div class="batch-summary" id="batchSummary">
+        <div class="batch-summary-stats">
+          <div class="batch-stat-item">
+            <span class="batch-stat-label">已选工单</span>
+            <strong>${summary.count}</strong>
+          </div>
+          <div class="batch-stat-item">
+            <span class="batch-stat-label">计划总数</span>
+            <strong>${summary.totalPlan}</strong>
+          </div>
+          <div class="batch-stat-item">
+            <span class="batch-stat-label">完成总数</span>
+            <strong>${summary.totalCompleted}</strong>
+          </div>
+          <div class="batch-stat-item">
+            <span class="batch-stat-label">良品总数</span>
+            <strong>${summary.totalGood}</strong>
+          </div>
+          <div class="batch-summary-lines">
+            <span class="batch-stat-label">涉及产线</span>
+            ${summary.lines.map((line) => `<span class="batch-line-tag">${e(line)}</span>`).join('')}
+          </div>
+        </div>
+        <div class="batch-actions">
+          <button class="primary-btn" id="batchStartBtn" type="button" ${startableCount === 0 ? 'disabled' : ''}>批量开工</button>
+          <button class="primary-btn" id="batchCompleteBtn" type="button" ${completableCount === 0 ? 'disabled' : ''}>批量完工</button>
+          <button class="ghost-btn" id="batchClearBtn" type="button">取消选择</button>
+        </div>
+      </div>
+    ` : '';
 
     return twoColumn(
       sectionCard(
@@ -542,6 +602,7 @@
             <table>
               <thead>
                 <tr>
+                  <th><input type="checkbox" class="batch-checkbox" id="selectAllCheckbox"></th>
                   <th>工单号</th>
                   <th>产品</th>
                   <th>产线</th>
@@ -555,6 +616,7 @@
               <tbody id="orderTableBody">${rows}</tbody>
             </table>
           </div>
+          ${selectionSummary}
         `
       ),
       sectionCard(
@@ -1080,6 +1142,10 @@
     const keywordFilter = document.getElementById('keywordFilter');
     const orderForm = document.getElementById('orderForm');
     const orderTableBody = document.getElementById('orderTableBody');
+    const selectAllCheckbox = document.getElementById('selectAllCheckbox');
+    const batchStartBtn = document.getElementById('batchStartBtn');
+    const batchCompleteBtn = document.getElementById('batchCompleteBtn');
+    const batchClearBtn = document.getElementById('batchClearBtn');
 
     statusFilter?.addEventListener('change', (event) => {
       state.filters.status = event.target.value;
@@ -1117,7 +1183,29 @@
       commit('工单已创建');
     });
 
+    selectAllCheckbox?.addEventListener('change', () => {
+      const filtered = getFilteredOrders();
+      if (selectAllCheckbox.checked) {
+        filtered.forEach((item) => selectedIds.add(item.id));
+      } else {
+        filtered.forEach((item) => selectedIds.delete(item.id));
+      }
+      renderCurrentPage();
+    });
+
     orderTableBody?.addEventListener('click', (event) => {
+      const checkbox = event.target.closest('input[data-order-checkbox]');
+      if (checkbox) {
+        const id = checkbox.dataset.orderCheckbox;
+        if (checkbox.checked) {
+          selectedIds.add(id);
+        } else {
+          selectedIds.delete(id);
+        }
+        renderCurrentPage();
+        return;
+      }
+
       const button = event.target.closest('button[data-order-action]');
       if (!button) return;
       const order = getOrderById(button.dataset.id);
@@ -1137,6 +1225,55 @@
       addTimeline(order.orderNo + ' 状态更新为 ' + order.status);
       commit(order.orderNo + ' 已更新');
     });
+
+    batchStartBtn?.addEventListener('click', () => {
+      const selected = getSelectedOrders();
+      const startable = selected.filter((item) => item.status === '待开工');
+      if (!startable.length) {
+        showToast('所选工单中没有待开工的工单');
+        return;
+      }
+      startable.forEach((order) => {
+        order.status = '生产中';
+        order.progress = Math.max(order.progress, 5);
+        order.lastUpdate = nowTime();
+        addTimeline(order.orderNo + ' 批量开工，状态更新为生产中');
+      });
+      selectedIds.clear();
+      commit('已批量开工 ' + startable.length + ' 条工单');
+    });
+
+    batchCompleteBtn?.addEventListener('click', () => {
+      const selected = getSelectedOrders();
+      const completable = selected.filter((item) => item.status !== '已完成');
+      if (!completable.length) {
+        showToast('所选工单已全部完成');
+        return;
+      }
+      completable.forEach((order) => {
+        order.status = '已完成';
+        order.completedQty = order.planQty;
+        order.defectQty = Math.max(order.defectQty, Math.round(order.planQty * 0.015));
+        order.goodQty = Math.max(0, order.completedQty - order.defectQty);
+        order.progress = 100;
+        order.lastUpdate = nowTime();
+        addTimeline(order.orderNo + ' 批量完工，状态更新为已完成');
+      });
+      selectedIds.clear();
+      commit('已批量完工 ' + completable.length + ' 条工单');
+    });
+
+    batchClearBtn?.addEventListener('click', () => {
+      selectedIds.clear();
+      renderCurrentPage();
+    });
+
+    if (selectAllCheckbox) {
+      const filteredIds = getFilteredOrders().map((item) => item.id);
+      const selectedInView = filteredIds.filter((id) => selectedIds.has(id));
+      selectAllCheckbox.checked = filteredIds.length > 0 && selectedInView.length === filteredIds.length;
+      selectAllCheckbox.indeterminate = selectedInView.length > 0 && selectedInView.length < filteredIds.length;
+    }
   }
 
   function bindReport() {
@@ -1735,6 +1872,70 @@
         padding: 14px 12px;
         border-bottom: 1px solid #eef3f8;
         vertical-align: top;
+      }
+      .batch-checkbox {
+        width: 18px;
+        height: 18px;
+        cursor: pointer;
+      }
+      thead th:first-child {
+        text-align: center;
+      }
+      .batch-summary {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 20px;
+        padding: 16px 20px;
+        background: #f8fbff;
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        margin-top: 16px;
+        flex-wrap: wrap;
+      }
+      .batch-summary-stats {
+        display: flex;
+        gap: 24px;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+      .batch-stat-item {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .batch-stat-item strong {
+        font-size: 18px;
+        color: var(--text);
+      }
+      .batch-stat-label {
+        font-size: 12px;
+        color: var(--subtle);
+        font-weight: 600;
+      }
+      .batch-summary-lines {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+      .batch-line-tag {
+        display: inline-block;
+        padding: 3px 10px;
+        border-radius: 999px;
+        background: var(--primary-soft);
+        color: var(--primary);
+        font-size: 12px;
+        font-weight: 700;
+      }
+      .batch-actions {
+        display: flex;
+        gap: 10px;
+        flex-shrink: 0;
+      }
+      button[disabled] {
+        opacity: 0.4;
+        cursor: not-allowed;
       }
       .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .field {
