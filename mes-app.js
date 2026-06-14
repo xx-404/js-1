@@ -164,8 +164,8 @@
         { id: 'MT-3002', equipmentId: 'EQ-501', type: '校准', planDate: '2026-06-15', owner: '苏工', status: '执行中' }
       ],
       andons: [
-        { id: 'AND-001', line: 'ASM-02', type: '设备异常', owner: '陈工', status: '处理中', time: '10:18', remark: '锁附机扭矩报警' },
-        { id: 'AND-002', line: 'SMT-01', type: '物料短缺', owner: '仓储协调', status: '待响应', time: '09:36', remark: '焊膏余量不足' }
+        { id: 'AND-001', line: 'ASM-02', type: '设备异常', owner: '陈工', status: '处理中', time: '10:18', remark: '锁附机扭矩报警', createdAt: Date.now() - 42 * 60000, severity: '紧急', escalatedAt: '', closedAt: '', responseLog: [{ time: '10:25', action: '响应', operator: '陈工', note: '已到现场确认' }] },
+        { id: 'AND-002', line: 'SMT-01', type: '物料短缺', owner: '仓储协调', status: '待响应', time: '09:36', remark: '焊膏余量不足', createdAt: Date.now() - 84 * 60000, severity: '一般', escalatedAt: '', closedAt: '', responseLog: [] }
       ],
       traceRecords: [
         { id: 'TR-001', serialNo: 'SN-20260613-001', orderId: 'ORD-1001', batchNo: 'LOT-20260613-A', process: '贴片', status: '已绑定' },
@@ -317,12 +317,46 @@
     return state.qualityRecords.filter(isAnomalyOpen);
   }
 
+  function getAndonTimeoutMinutes(type) {
+    if (type === '设备异常') return 30;
+    if (type === '质量异常') return 45;
+    return 60;
+  }
+
+  function getAndonSeverity(type) {
+    if (type === '设备异常') return '紧急';
+    if (type === '质量异常') return '紧急';
+    return '一般';
+  }
+
+  function getAndonElapsedMinutes(andon) {
+    if (!andon.createdAt) return 0;
+    return Math.max(0, Math.round((Date.now() - andon.createdAt) / 60000));
+  }
+
+  function isAndonTimedOut(andon) {
+    if (andon.status === '已关闭') return false;
+    return getAndonElapsedMinutes(andon) > getAndonTimeoutMinutes(andon.type);
+  }
+
+  function isOpenAndon(andon) {
+    return andon.status !== '已关闭';
+  }
+
+  function formatElapsed(minutes) {
+    if (minutes < 60) return minutes + ' 分钟';
+    const hours = Math.floor(minutes / 60);
+    const mins = minutes % 60;
+    return hours + ' 小时' + (mins > 0 ? ' ' + mins + ' 分钟' : '');
+  }
+
   function getBadgeClass(status) {
-    if (['生产中', '运行中', '处理中', '执行中', '运输中', '在岗', '跟进中'].includes(status)) return 'running';
+    if (['生产中', '运行中', '处理中', '执行中', '运输中', '在岗', '跟进中', '已响应'].includes(status)) return 'running';
     if (['已完成', '合格', '正常', '已下发', '已绑定', '已签收', '生效中', '有效', '已关闭'].includes(status)) return 'done';
     if (['待开工', '待机', '待排产', '待执行', '待响应', '待出库', '待检', '待处理'].includes(status)) return 'pending';
-    if (['维护中', '培训中', '换型中', '待复判', '让步接收', '待审批', '复判中'].includes(status)) return 'warning';
-    if (['故障', '不合格', '预警', '休假'].includes(status)) return 'danger';
+    if (['维护中', '培训中', '换型中', '待复判', '让步接收', '待审批', '复判中', '已升级'].includes(status)) return 'warning';
+    if (['故障', '不合格', '预警', '休假', '超时', '紧急'].includes(status)) return 'danger';
+    if (['一般', '低'].includes(status)) return 'idle';
     return 'idle';
   }
 
@@ -460,6 +494,18 @@
         const statusLabel = item.handlingStatus || '待处理';
         alerts.push({ title: `${item.type} ${item.result}（${statusLabel}）`, text: `${order ? order.orderNo : item.orderId} 需质量复核${item.handler ? '，责任人：' + item.handler : ''}`, level: item.result === '不合格' ? 'danger' : 'warning' });
       }
+    });
+
+    state.andons.forEach((item) => {
+      if (item.status === '已关闭') return;
+      const timedOut = isAndonTimedOut(item);
+      const elapsed = getAndonElapsedMinutes(item);
+      const prefix = timedOut ? '【超时】' : '';
+      alerts.push({
+        title: `${prefix}安灯 ${item.id} ${item.type}`,
+        text: `${item.line} · ${item.owner} · 已耗时 ${formatElapsed(elapsed)}${timedOut ? '，超出 ' + getAndonTimeoutMinutes(item.type) + ' 分钟时限' : ''}`,
+        level: timedOut ? 'danger' : (item.severity === '紧急' ? 'danger' : 'warning')
+      });
     });
 
     const lineCards = lineList.map((line) => {
@@ -1015,33 +1061,98 @@
   }
 
   function renderAndon() {
-    const rows = state.andons.slice(0, 10).map((item) => `
-      <tr>
-        <td>${e(item.id)}</td>
-        <td>${e(item.line)}</td>
-        <td>${e(item.type)}</td>
-        <td>${e(item.owner)}</td>
-        <td>${badge(item.status)}</td>
-        <td>${e(item.time)}</td>
-      </tr>
-    `).join('');
+    const openAndons = state.andons.filter(isOpenAndon);
+    const closedAndons = state.andons.filter((item) => item.status === '已关闭');
+    const timedOutCount = openAndons.filter(isAndonTimedOut).length;
 
-    return twoColumn(
-      sectionCard('安灯记录', '异常安灯事件、责任人和处理进度', `<div class="table-wrap"><table><thead><tr><th>编号</th><th>产线</th><th>异常类型</th><th>责任人</th><th>状态</th><th>时间</th></tr></thead><tbody>${rows}</tbody></table></div>`),
-      sectionCard(
-        '发起安灯',
-        '快速发起物料、设备或质量异常',
-        `
-          <form id="andonForm" class="form-grid">
-            <div class="field"><label>产线</label><select name="line">${optionsFromLines('SMT-01')}</select></div>
-            <div class="field"><label>异常类型</label><select name="type"><option value="设备异常">设备异常</option><option value="物料短缺">物料短缺</option><option value="质量异常">质量异常</option></select></div>
-            <div class="field"><label>责任人</label><input name="owner" type="text" value="车间主管-陈工"></div>
-            <div class="field"><label>说明</label><input name="remark" type="text" placeholder="填写异常说明"></div>
-            <div class="full button-row"><button class="primary-btn" type="submit">提交安灯</button></div>
-          </form>
-        `
-      )
-    );
+    const summary = `
+      <div class="stats-grid" style="grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:16px;">
+        <div class="metric-card"><small>活跃安灯</small><strong>${openAndons.length}</strong><span>待响应 + 处理中</span></div>
+        <div class="metric-card"><small>超时未处理</small><strong style="color:${timedOutCount > 0 ? 'var(--danger)' : 'var(--success)'};">${timedOutCount}</strong><span>超出响应时限</span></div>
+        <div class="metric-card"><small>已关闭</small><strong style="color:var(--success);">${closedAndons.length}</strong><span>异常已闭环</span></div>
+        <div class="metric-card"><small>总安灯数</small><strong>${state.andons.length}</strong><span>含全部历史记录</span></div>
+      </div>
+    `;
+
+    const andonCards = state.andons.slice(0, 12).map((item) => {
+      const elapsed = getAndonElapsedMinutes(item);
+      const timeout = getAndonTimeoutMinutes(item.type);
+      const timedOut = isAndonTimedOut(item);
+      const isOpen = isOpenAndon(item);
+      const progressPct = Math.min(100, Math.round((elapsed / timeout) * 100));
+      const progressBarColor = timedOut ? 'var(--danger)' : progressPct > 70 ? 'var(--warning)' : 'var(--primary)';
+
+      const logItems = (item.responseLog || []).slice(0, 4).map((log) => `
+        <div style="display:flex;gap:8px;align-items:flex-start;padding:6px 0;border-bottom:1px solid #eef3f8;">
+          <span style="font-size:12px;color:var(--subtle);white-space:nowrap;">${e(log.time)}</span>
+          <span style="font-size:13px;"><strong>${e(log.action)}</strong> · ${e(log.operator)}${log.note ? ' — ' + e(log.note) : ''}</span>
+        </div>
+      `).join('');
+
+      return `
+        <div class="list-card" style="${!isOpen ? 'opacity:0.55;' : timedOut ? 'border-color:#fca5a5;background:#fef2f2;' : ''}">
+          <div class="list-top">
+            <div>
+              <strong>${e(item.id)} · ${e(item.type)}</strong>
+              <small>${e(item.line)} · ${e(item.owner)} · 发起 ${e(item.time)}</small>
+            </div>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+              ${badge(item.severity || '一般')}
+              ${badge(item.status)}
+              ${timedOut ? badge('超时') : ''}
+            </div>
+          </div>
+          <div style="margin:10px 0;padding:10px 14px;background:#f8fbff;border-radius:12px;border:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+              <span style="font-size:13px;color:var(--subtle);">已耗时 ${formatElapsed(elapsed)} / 限时 ${timeout} 分钟</span>
+              <span style="font-size:13px;font-weight:700;color:${progressBarColor};">${progressPct}%</span>
+            </div>
+            <div class="progress" style="margin-top:0;"><div style="width:${progressPct}%;background:${progressBarColor};"></div></div>
+            <div style="margin-top:8px;font-size:13px;color:var(--subtle);">说明：${e(item.remark || '无')}</div>
+            ${item.escalatedAt ? `<div style="margin-top:4px;font-size:12px;color:var(--warning);font-weight:700;">⚠ 已于 ${e(item.escalatedAt)} 升级处理</div>` : ''}
+            ${item.closedAt ? `<div style="margin-top:4px;font-size:12px;color:var(--success);font-weight:700;">✓ 已于 ${e(item.closedAt)} 关闭</div>` : ''}
+          </div>
+          ${(item.responseLog || []).length > 0 ? `<div style="margin:8px 0;padding:8px 12px;background:#f8fafc;border-radius:10px;">${logItems}</div>` : ''}
+          ${isOpen ? `
+            <div class="table-actions">
+              <button class="small-btn" data-andon-action="respond" data-id="${item.id}">响应处理</button>
+              <button class="small-btn" data-andon-action="escalate" data-id="${item.id}">升级</button>
+              <button class="small-btn" data-andon-action="close" data-id="${item.id}">关闭安灯</button>
+            </div>
+          ` : '<div style="font-size:12px;color:var(--success);font-weight:700;margin-top:4px;">✓ 安灯已闭环</div>'}
+        </div>
+      `;
+    }).join('');
+
+    const emptyState = state.andons.length === 0 ? '<div class="empty">暂无安灯记录</div>' : '';
+
+    return `
+      ${twoColumn(
+        sectionCard(
+          '安灯闭环管理',
+          '响应、升级、关闭全流程跟踪，超时自动预警',
+          `
+            ${summary}
+            <div class="stack-list">${andonCards}${emptyState}</div>
+          `,
+          '<a class="ghost-link" href="quality.html">查看质量异常</a>'
+        ),
+        sectionCard(
+          '发起安灯',
+          '快速发起物料、设备或质量异常，自动设定紧急程度和超时时限',
+          `
+            <form id="andonForm" class="form-grid">
+              <div class="field"><label>产线</label><select name="line">${optionsFromLines('SMT-01')}</select></div>
+              <div class="field"><label>异常类型</label><select name="type"><option value="设备异常">设备异常（限时 30 分钟）</option><option value="物料短缺">物料短缺（限时 60 分钟）</option><option value="质量异常">质量异常（限时 45 分钟）</option></select></div>
+              <div class="field"><label>责任人</label><input name="owner" type="text" value="车间主管-陈工"></div>
+              <div class="field"><label>紧急程度</label><select name="severity"><option value="紧急">紧急</option><option value="一般">一般</option><option value="低">低</option></select></div>
+              <div class="field full"><label>说明</label><textarea name="remark" placeholder="填写异常说明、影响范围和初步判断"></textarea></div>
+              <div class="full button-row"><button class="primary-btn" type="submit">提交安灯</button></div>
+            </form>
+          `
+        )
+      )}
+    `;
   }
 
   function renderTrace() {
@@ -1630,7 +1741,12 @@
       owner: record.handler || record.inspector || '待分配',
       status: '待响应',
       time: nowTime(),
-      remark: '由质检异常 ' + record.id + ' 升级：' + (record.remark || record.conclusion || '质量异常')
+      remark: '由质检异常 ' + record.id + ' 升级：' + (record.remark || record.conclusion || '质量异常'),
+      createdAt: Date.now(),
+      severity: '紧急',
+      escalatedAt: '',
+      closedAt: '',
+      responseLog: []
     });
     record.andonId = andonId;
     record.handlingStatus = record.handlingStatus || '跟进中';
@@ -1766,21 +1882,137 @@
 
   function bindAndon() {
     const form = document.getElementById('andonForm');
+    const content = document.getElementById('pageContent');
+
     form?.addEventListener('submit', (event) => {
       event.preventDefault();
       const formData = new FormData(form);
+      const type = formData.get('type') || '设备异常';
+      const severity = formData.get('severity') || getAndonSeverity(type);
       state.andons.unshift({
         id: generateId('AND'),
         line: formData.get('line') || 'SMT-01',
-        type: formData.get('type') || '设备异常',
+        type,
         owner: formData.get('owner') || '待分配',
         status: '待响应',
         time: nowTime(),
-        remark: formData.get('remark') || ''
+        remark: formData.get('remark') || '',
+        createdAt: Date.now(),
+        severity,
+        escalatedAt: '',
+        closedAt: '',
+        responseLog: []
       });
-      addTimeline(String(formData.get('line') || '产线') + ' 发起安灯');
+      addTimeline(String(formData.get('line') || '产线') + ' 发起安灯（' + type + ' · ' + severity + '）');
       commit('安灯已提交');
     });
+
+    content?.addEventListener('click', (event) => {
+      const button = event.target.closest('button[data-andon-action]');
+      if (!button) return;
+      const action = button.dataset.andonAction;
+      const andonId = button.dataset.id;
+      const andon = state.andons.find((item) => item.id === andonId);
+      if (!andon) return;
+
+      if (action === 'respond') {
+        showAndonRespondDialog(andon);
+      }
+      if (action === 'escalate') {
+        escalateAndon(andon);
+      }
+      if (action === 'close') {
+        closeAndon(andon);
+      }
+    });
+  }
+
+  function showAndonRespondDialog(andon) {
+    const existing = document.getElementById('andonRespondOverlay');
+    if (existing) existing.remove();
+
+    const overlay = document.createElement('div');
+    overlay.id = 'andonRespondOverlay';
+    overlay.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,0.4);display:flex;align-items:center;justify-content:center;z-index:1000;';
+
+    const elapsed = getAndonElapsedMinutes(andon);
+    const timedOut = isAndonTimedOut(andon);
+
+    overlay.innerHTML = `
+      <div style="background:#fff;border-radius:18px;padding:24px;width:460px;max-width:90vw;box-shadow:var(--shadow);">
+        <h3 style="margin:0 0 4px;">响应处理 · ${e(andon.id)}</h3>
+        <small style="color:var(--subtle);">${e(andon.type)} · ${e(andon.line)} · 已耗时 ${formatElapsed(elapsed)}${timedOut ? '（已超时）' : ''}</small>
+        <form id="andonRespondForm" style="display:grid;gap:14px;margin-top:18px;">
+          <div class="field"><label>处理人</label><input name="operator" type="text" value="${e(andon.owner)}" placeholder="当前处理人"></div>
+          <div class="field"><label>目标状态</label><select name="status">
+            <option value="处理中" ${andon.status === '处理中' ? 'selected' : ''}>处理中</option>
+            <option value="已响应">已响应（继续跟进）</option>
+          </select></div>
+          <div class="field full"><label>处理说明</label><textarea name="note" placeholder="填写现场排查情况、处理措施或需要的支持"></textarea></div>
+          <div class="button-row" style="justify-content:flex-end;">
+            <button type="button" class="ghost-btn" id="andonRespondCancel">取消</button>
+            <button type="submit" class="primary-btn">提交响应</button>
+          </div>
+        </form>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+
+    document.getElementById('andonRespondCancel').addEventListener('click', () => overlay.remove());
+    overlay.addEventListener('click', (event) => { if (event.target === overlay) overlay.remove(); });
+
+    document.getElementById('andonRespondForm').addEventListener('submit', (event) => {
+      event.preventDefault();
+      const formData = new FormData(event.target);
+      const operator = formData.get('operator') || andon.owner;
+      const newStatus = formData.get('status') || '处理中';
+      const note = formData.get('note') || '';
+
+      andon.status = newStatus;
+      andon.owner = operator;
+      if (!Array.isArray(andon.responseLog)) andon.responseLog = [];
+      andon.responseLog.unshift({ time: nowTime(), action: '响应', operator, note });
+
+      addTimeline(andon.line + ' 安灯 ' + andon.id + ' 已响应（' + newStatus + '）');
+      overlay.remove();
+      commit('安灯响应已提交');
+    });
+  }
+
+  function escalateAndon(andon) {
+    if (andon.status === '已关闭') {
+      showToast('已关闭的安灯无法升级');
+      return;
+    }
+    const previousStatus = andon.status;
+    andon.status = '处理中';
+    andon.escalatedAt = nowTime();
+    if (andon.severity === '一般') andon.severity = '紧急';
+    if (!Array.isArray(andon.responseLog)) andon.responseLog = [];
+    andon.responseLog.unshift({ time: nowTime(), action: '升级', operator: '系统', note: '从 ' + previousStatus + ' 升级，紧急程度提升' });
+
+    addTimeline(andon.line + ' 安灯 ' + andon.id + ' 已升级（' + andon.severity + '）');
+    commit('安灯已升级');
+  }
+
+  function closeAndon(andon) {
+    andon.status = '已关闭';
+    andon.closedAt = nowTime();
+    if (!Array.isArray(andon.responseLog)) andon.responseLog = [];
+    andon.responseLog.unshift({ time: nowTime(), action: '关闭', operator: '系统', note: '安灯闭环关闭' });
+
+    addTimeline(andon.line + ' 安灯 ' + andon.id + ' 已关闭闭环');
+
+    const relatedQualityRecord = state.qualityRecords.find((q) => q.andonId === andon.id && isAnomalyOpen(q));
+    if (relatedQualityRecord) {
+      relatedQualityRecord.handlingStatus = '已关闭';
+      relatedQualityRecord.handledAt = nowTime();
+      if (!relatedQualityRecord.conclusion) {
+        relatedQualityRecord.conclusion = '随安灯关闭同步闭环';
+      }
+    }
+
+    commit('安灯已关闭');
   }
 
   function bindTrace() {
