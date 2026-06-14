@@ -197,7 +197,8 @@
         { time: '10:10', text: '巡检完成，MO-202606-101 检验结果为合格' },
         { time: '09:45', text: 'ASM-02 更新装配程序，设备 OEE 提升 2%' },
         { time: '09:20', text: '库存预警：铝电解电容低于安全库存' }
-      ]
+      ],
+      equipmentRisks: []
     };
   }
 
@@ -212,7 +213,8 @@
         filters: {
           ...base.filters,
           ...(saved.filters || {})
-        }
+        },
+        equipmentRisks: saved.equipmentRisks || []
       };
     } catch {
       return base;
@@ -222,7 +224,6 @@
   let state = loadState();
   let toastTimer = null;
   const selectedIds = new Set();
-  let reportDetailOrderId = presetOrderId || '';
 
   function saveState() {
     try {
@@ -303,7 +304,7 @@
 
   function getBadgeClass(status) {
     if (['生产中', '运行中', '处理中', '执行中', '运输中', '在岗'].includes(status)) return 'running';
-    if (['已完成', '合格', '正常', '已下发', '已绑定', '已签收', '生效中', '有效'].includes(status)) return 'done';
+    if (['已完成', '合格', '正常', '已下发', '已绑定', '已签收', '生效中'].includes(status)) return 'done';
     if (['待开工', '待机', '待排产', '待执行', '待响应', '待出库', '待检'].includes(status)) return 'pending';
     if (['维护中', '培训中', '换型中', '待复判', '让步接收', '待审批'].includes(status)) return 'warning';
     if (['故障', '不合格', '预警', '休假'].includes(status)) return 'danger';
@@ -430,8 +431,19 @@
     const alerts = [];
 
     state.equipment.forEach((item) => {
-      if (item.status === '故障') alerts.push({ title: `${item.name} 故障`, text: `${item.line} 设备异常，请尽快处理`, level: 'danger' });
-      if (item.status === '维护中') alerts.push({ title: `${item.name} 维护中`, text: item.remark || '设备维护中，关注排程影响', level: 'warning' });
+      const affectedRisks = state.equipmentRisks.filter((r) => r.equipmentId === item.id);
+      const affectedCount = affectedRisks.length;
+      if (item.status === '故障') alerts.push({ title: `${item.name} 故障`, text: `${item.line} 设备异常${affectedCount > 0 ? '，影响 ' + affectedCount + ' 个工单' : ''}，请尽快处理`, level: 'danger' });
+      if (item.status === '维护中') alerts.push({ title: `${item.name} 维护中`, text: `${item.remark || '设备维护中'}${affectedCount > 0 ? '，影响 ' + affectedCount + ' 个工单' : '，关注排程影响'}`, level: 'warning' });
+    });
+
+    const overduePlans = state.maintenancePlans.filter((p) => {
+      const eq = getEquipmentById(p.equipmentId);
+      return eq && p.status !== '已完成' && p.planDate < '2026-06-14';
+    });
+    overduePlans.forEach((plan) => {
+      const eq = getEquipmentById(plan.equipmentId);
+      alerts.push({ title: `${eq.name} 保养逾期`, text: `${plan.type} 计划于 ${plan.planDate}，已逾期`, level: 'warning' });
     });
 
     state.inventory.forEach((item) => {
@@ -452,9 +464,14 @@
       const completedQty = orders.reduce((sum, item) => sum + item.completedQty, 0);
       const progress = planQty ? Math.round((completedQty / planQty) * 100) : 0;
       const oee = equipment.length ? Math.round(equipment.reduce((sum, item) => sum + item.oee, 0) / equipment.length) : 0;
+      const lineRisks = state.equipmentRisks.filter((r) => {
+        const eq = getEquipmentById(r.equipmentId);
+        return eq && eq.line === line;
+      });
+      const hasRisk = lineRisks.length > 0;
       return `
         <div class="mini-card">
-          <strong>${e(line)}</strong>
+          <strong>${e(line)}${hasRisk ? ' <span style="color:var(--danger);font-size:12px">⚠ 设备异常</span>' : ''}</strong>
           <small>工单 ${orders.length} 个 · 设备 ${equipment.length} 台</small>
           <div class="row-line"><span>达成率</span><strong>${progress}%</strong></div>
           <div class="progress"><div style="width:${progress}%"></div></div>
@@ -533,25 +550,34 @@
     const startableCount = selectedOrders.filter((item) => item.status === '待开工').length;
     const completableCount = selectedOrders.filter((item) => item.status !== '已完成').length;
 
-    const rows = filtered.length ? filtered.map((order) => `
-      <tr>
-        <td><input type="checkbox" class="batch-checkbox" data-order-checkbox="${order.id}" ${selectedIds.has(order.id) ? 'checked' : ''}></td>
-        <td>${e(order.orderNo)}</td>
-        <td>${e(order.productName)}<br><small>优先级：${e(order.priority)}</small></td>
-        <td>${e(order.line)}</td>
-        <td>${order.planQty}</td>
-        <td>${order.completedQty}</td>
-        <td>${formatRate(order)}</td>
-        <td>${badge(order.status)}</td>
-        <td>
-          <div class="table-actions">
-            ${order.status === '待开工' ? `<button class="small-btn" data-order-action="start" data-id="${order.id}">开工</button>` : ''}
-            ${order.status !== '已完成' ? `<button class="small-btn" data-order-action="complete" data-id="${order.id}">完工</button>` : ''}
-            <a class="small-link" href="report.html?orderId=${order.id}">去报工</a>
-          </div>
-        </td>
-      </tr>
-    `).join('') : '<tr><td colspan="9"><div class="empty">没有匹配的工单记录</div></td></tr>';
+    const rows = filtered.length ? filtered.map((order) => {
+      const orderRisks = state.equipmentRisks.filter((r) => r.orderId === order.id);
+      const riskBanners = orderRisks.map((r) => {
+        const eq = getEquipmentById(r.equipmentId);
+        if (!eq) return '';
+        const isWarning = r.reason === '维护中';
+        return `<div class="risk-banner ${isWarning ? 'warning' : ''}">⚠ ${e(eq.name)} ${e(r.reason)}，可能影响本工单生产进度</div>`;
+      }).join('');
+      return `
+        <tr>
+          <td><input type="checkbox" class="batch-checkbox" data-order-checkbox="${order.id}" ${selectedIds.has(order.id) ? 'checked' : ''}></td>
+          <td>${e(order.orderNo)}${riskBanners}</td>
+          <td>${e(order.productName)}<br><small>优先级：${e(order.priority)}</small></td>
+          <td>${e(order.line)}</td>
+          <td>${order.planQty}</td>
+          <td>${order.completedQty}</td>
+          <td>${formatRate(order)}</td>
+          <td>${badge(order.status)}</td>
+          <td>
+            <div class="table-actions">
+              ${order.status === '待开工' ? `<button class="small-btn" data-order-action="start" data-id="${order.id}">开工</button>` : ''}
+              ${order.status !== '已完成' ? `<button class="small-btn" data-order-action="complete" data-id="${order.id}">完工</button>` : ''}
+              <a class="small-link" href="report.html?orderId=${order.id}">去报工</a>
+            </div>
+          </td>
+        </tr>
+      `;
+    }).join('') : '<tr><td colspan="9"><div class="empty">没有匹配的工单记录</div></td></tr>';
 
     const selectionSummary = hasSelection ? `
       <div class="batch-summary" id="batchSummary">
@@ -639,61 +665,20 @@
     );
   }
 
-  function getReportsForScope(orderId) {
-    return state.reports.filter((item) => !orderId || item.orderId === orderId);
-  }
-
-  function findLatestValidReport(orderId) {
-    return state.reports.find((item) => !item.voided && (!orderId || item.orderId === orderId));
-  }
-
-  function renderOrderReportSummary(order) {
-    const reports = getReportsForScope(order.id);
-    const validCount = reports.filter((item) => !item.voided).length;
-    const voidedCount = reports.length - validCount;
-    return `
-      <div class="list-card report-summary">
-        <div class="list-top">
-          <div>
-            <strong>${e(order.orderNo)}</strong>
-            <small>${e(order.productName)} · ${e(order.line)} · ${e(order.operator)}</small>
-          </div>
-          ${badge(order.status)}
-        </div>
-        <div class="row-line"><span>计划 ${order.planQty} · 完成 ${order.completedQty} · 良品 ${order.goodQty} · 不良 ${order.defectQty}</span><strong>${order.progress}%</strong></div>
-        <div class="progress"><div style="width:${order.progress}%"></div></div>
-        <div class="row-line"><span>良率 ${formatRate(order)} · 有效报工 ${validCount} 条 · 已撤销 ${voidedCount} 条</span><span>更新 ${e(order.lastUpdate)}</span></div>
-      </div>
-    `;
-  }
-
   function renderReport() {
-    const scopeOrderId = reportDetailOrderId && getOrderById(reportDetailOrderId) ? reportDetailOrderId : '';
-    const scopeOrder = scopeOrderId ? getOrderById(scopeOrderId) : null;
-    const isAllScope = !scopeOrder;
-    const scopedReports = isAllScope ? state.reports.slice(0, 10) : getReportsForScope(scopeOrderId);
-    const latestValid = findLatestValidReport(scopeOrderId);
-
-    const detailRows = scopedReports.length ? scopedReports.map((item) => {
+    const rows = state.reports.slice(0, 10).map((item) => {
       const order = getOrderById(item.orderId);
-      const statusLabel = item.voided ? '已撤销' : '有效';
       return `
-        <tr class="${item.voided ? 'voided-row' : ''}">
+        <tr>
           <td>${e(item.time)}</td>
-          ${isAllScope ? `<td>${e(order ? order.orderNo : item.orderId)}</td>` : ''}
+          <td>${e(order ? order.orderNo : item.orderId)}</td>
           <td>${item.output}</td>
           <td>${item.goodQty}</td>
           <td>${item.defectQty}</td>
           <td>${item.hours}h</td>
-          <td>${badge(statusLabel)}</td>
         </tr>
       `;
-    }).join('') : `<tr><td colspan="${isAllScope ? 7 : 6}"><div class="empty">${isAllScope ? '暂无报工记录' : '该工单暂无报工记录'}</div></td></tr>`;
-
-    const detailDesc = isAllScope
-      ? '选择工单可查看单个工单的报工明细，并撤销其最近一条有效报工'
-      : '查看该工单全部报工，可撤销最近一条有效报工';
-    const undoLabel = isAllScope ? '撤销最近一条报工' : '撤销该工单最近报工';
+    }).join('');
 
     return twoColumn(
       sectionCard(
@@ -713,21 +698,13 @@
         `
       ),
       sectionCard(
-        '报工明细与撤销',
-        detailDesc,
+        '最近报工记录',
+        '最近 10 条报工实时更新',
         `
-          <div class="toolbar-row">
-            <select id="reportOrderFilter">
-              <option value="">全部工单</option>
-              ${state.orders.map((item) => `<option value="${item.id}" ${item.id === scopeOrderId ? 'selected' : ''}>${e(item.orderNo)} · ${e(item.productName)}</option>`).join('')}
-            </select>
-            <button class="primary-btn" id="undoReportBtn" type="button" data-undo-report="${latestValid ? latestValid.id : ''}" ${latestValid ? '' : 'disabled'}>${undoLabel}</button>
-          </div>
-          ${scopeOrder ? renderOrderReportSummary(scopeOrder) : ''}
           <div class="table-wrap">
             <table>
-              <thead><tr><th>时间</th>${isAllScope ? '<th>工单</th>' : ''}<th>产出</th><th>良品</th><th>不良</th><th>工时</th><th>状态</th></tr></thead>
-              <tbody>${detailRows}</tbody>
+              <thead><tr><th>时间</th><th>工单</th><th>产出</th><th>良品</th><th>不良</th><th>工时</th></tr></thead>
+              <tbody>${rows}</tbody>
             </table>
           </div>
         `
@@ -774,26 +751,48 @@
   }
 
   function renderEquipment() {
-    const rows = state.equipment.map((item) => `
-      <tr>
-        <td>${e(item.id)}</td>
-        <td>${e(item.name)}<br><small>${e(item.remark || '暂无说明')}</small></td>
-        <td>${e(item.line)}</td>
-        <td>${badge(item.status)}</td>
-        <td>${item.oee}%</td>
-        <td>${e(item.owner)}</td>
-        <td>
-          <div class="table-actions">
-            <button class="small-btn" data-equipment-id="${item.id}" data-status="运行中">运行</button>
-            <button class="small-btn" data-equipment-id="${item.id}" data-status="待机">待机</button>
-            <button class="small-btn" data-equipment-id="${item.id}" data-status="故障">故障</button>
-          </div>
-        </td>
-      </tr>
-    `).join('');
+    const rows = state.equipment.map((item) => {
+      const affectedRisks = state.equipmentRisks.filter((r) => r.equipmentId === item.id);
+      const affectedCount = affectedRisks.length;
+      const hasOpenPlan = state.maintenancePlans.some((p) => p.equipmentId === item.id && (p.status === '待执行' || p.status === '执行中'));
+      return `
+        <tr>
+          <td>${e(item.id)}</td>
+          <td>${e(item.name)}${hasOpenPlan ? '<span class="maintenance-badge">有保养任务</span>' : ''}<br><small>${e(item.remark || '暂无说明')}</small></td>
+          <td>${e(item.line)}</td>
+          <td>${badge(item.status)}${affectedCount > 0 ? '<br><small style="color:var(--danger);font-weight:600;margin-top:4px;display:inline-block">影响 ' + affectedCount + ' 个工单</small>' : ''}</td>
+          <td>${item.oee}%</td>
+          <td>${e(item.owner)}</td>
+          <td>
+            <div class="table-actions">
+              <button class="small-btn" data-equipment-id="${item.id}" data-status="运行中">运行</button>
+              <button class="small-btn" data-equipment-id="${item.id}" data-status="待机">待机</button>
+              <button class="small-btn" data-equipment-id="${item.id}" data-status="故障">故障</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    }).join('');
+
+    const faultOrMaint = state.equipment.filter((eq) => eq.status === '故障' || eq.status === '维护中');
+    const riskSections = faultOrMaint.map((eq) => {
+      const risks = state.equipmentRisks.filter((r) => r.equipmentId === eq.id);
+      if (risks.length === 0) return '';
+      const isWarning = eq.status === '维护中';
+      return `
+        <div class="risk-section ${isWarning ? 'warning' : ''}">
+          <div class="risk-section-title">${e(eq.name)} (${e(eq.line)}) — ${eq.status === '故障' ? '设备故障' : '设备维护中'}</div>
+          ${risks.map((r) => {
+            const order = getOrderById(r.orderId);
+            if (!order) return '';
+            return `<div class="risk-order-item"><strong>${e(order.orderNo)}</strong> · ${e(order.productName)} · 进度 ${order.progress}% · ${badge(order.status)}</div>`;
+          }).join('')}
+        </div>
+      `;
+    }).join('');
 
     return twoColumn(
-      sectionCard('设备状态', '支持切换运行、待机、故障与维护状态', `<div class="table-wrap"><table><thead><tr><th>设备编号</th><th>设备名称</th><th>产线</th><th>状态</th><th>OEE</th><th>负责人</th><th>操作</th></tr></thead><tbody id="equipmentTableBody">${rows}</tbody></table></div>`),
+      sectionCard('设备状态', '支持切换运行、待机、故障与维护状态', `<div class="table-wrap"><table><thead><tr><th>设备编号</th><th>设备名称</th><th>产线</th><th>状态</th><th>OEE</th><th>负责人</th><th>操作</th></tr></thead><tbody id="equipmentTableBody">${rows}</tbody></table></div>${riskSections}`),
       sectionCard(
         '设备点检与说明',
         '快速更新设备状态与备注',
@@ -906,12 +905,14 @@
   function renderMaintenance() {
     const rows = state.maintenancePlans.slice(0, 10).map((item) => {
       const equipment = getEquipmentById(item.equipmentId);
+      const eqStatus = equipment ? equipment.status : '';
+      const isOverdue = item.status !== '已完成' && item.planDate < '2026-06-14';
       return `
         <tr>
           <td>${e(item.id)}</td>
-          <td>${e(equipment ? equipment.name : item.equipmentId)}</td>
+          <td>${e(equipment ? equipment.name : item.equipmentId)}${eqStatus === '故障' || eqStatus === '维护中' ? '<br><small style="color:var(--danger);font-weight:600">设备' + e(eqStatus) + '</small>' : ''}</td>
           <td>${e(item.type)}</td>
-          <td>${e(item.planDate)}</td>
+          <td>${e(item.planDate)}${isOverdue ? '<br><small style="color:var(--warning);font-weight:600">已逾期</small>' : ''}</td>
           <td>${e(item.owner)}</td>
           <td>${badge(item.status)}</td>
         </tr>
@@ -926,7 +927,7 @@
         `
           <form id="maintenanceForm" class="form-grid">
             <div class="field"><label>设备</label><select name="equipmentId">${optionsFromEquipment(state.equipment[0]?.id)}</select></div>
-            <div class="field"><label>类型</label><select name="type"><option value="日保养">日保养</option><option value="周点检">周点检</option><option value="校准">校准</option></select></div>
+            <div class="field"><label>类型</label><select name="type"><option value="日保养">日保养</option><option value="周点检">周点检</option><option value="校准">校准</option><option value="故障维修">故障维修</option></select></div>
             <div class="field"><label>计划时间</label><input name="planDate" type="date" value="2026-06-15"></div>
             <div class="field"><label>责任人</label><input name="owner" type="text" value="设备工程师-黄工"></div>
             <div class="full button-row"><button class="primary-btn" type="submit">保存保养任务</button></div>
@@ -1328,9 +1329,6 @@
 
   function bindReport() {
     const form = document.getElementById('reportForm');
-    const orderFilter = document.getElementById('reportOrderFilter');
-    const undoBtn = document.getElementById('undoReportBtn');
-
     form?.addEventListener('submit', (event) => {
       event.preventDefault();
       const formData = new FormData(form);
@@ -1343,33 +1341,12 @@
         showToast('请选择有效工单');
         return;
       }
-      if (output <= 0 || goodQty < 0 || defectQty < 0) {
-        showToast('产出需大于 0，良品与不良不能为负数');
-        return;
-      }
       if (goodQty + defectQty !== output) {
         showToast('良品与不良之和必须等于本次产出');
         return;
       }
-      const remaining = order.planQty - order.completedQty;
-      if (remaining <= 0) {
-        showToast('该工单已达计划数量，无法继续报工');
-        return;
-      }
-      if (output > remaining) {
-        showToast('本次产出超过计划剩余 ' + remaining + ' 件，请核对');
-        return;
-      }
-      const revert = {
-        completedQty: order.completedQty,
-        goodQty: order.goodQty,
-        defectQty: order.defectQty,
-        progress: order.progress,
-        status: order.status,
-        lastUpdate: order.lastUpdate
-      };
-      order.completedQty += output;
-      order.goodQty += goodQty;
+      order.completedQty = Math.min(order.planQty, order.completedQty + output);
+      order.goodQty = Math.min(order.completedQty, order.goodQty + goodQty);
       order.defectQty += defectQty;
       order.progress = Math.min(100, Math.round((order.completedQty / order.planQty) * 100));
       order.status = order.completedQty >= order.planQty ? '已完成' : '生产中';
@@ -1383,58 +1360,11 @@
         defectQty,
         hours: Number(formData.get('hours')) || 0,
         operator: formData.get('operator') || '未填写',
-        remark: formData.get('remark') || '',
-        voided: false,
-        revert
+        remark: formData.get('remark') || ''
       });
-      reportDetailOrderId = orderId;
-      addTimeline(order.orderNo + ' 新增报工 ' + output + ' 件，完成数更新为 ' + order.completedQty);
+      addTimeline(order.orderNo + ' 新增报工 ' + output + ' 件');
       commit('报工提交成功');
     });
-
-    orderFilter?.addEventListener('change', (event) => {
-      reportDetailOrderId = event.target.value;
-      renderCurrentPage();
-    });
-
-    undoBtn?.addEventListener('click', () => {
-      undoReportById(undoBtn.dataset.undoReport || '');
-    });
-  }
-
-  function undoReportById(reportId) {
-    if (!reportId) {
-      showToast('没有可撤销的有效报工记录');
-      return;
-    }
-    const report = state.reports.find((item) => item.id === reportId);
-    if (!report || report.voided) {
-      showToast('没有可撤销的有效报工记录');
-      return;
-    }
-    const order = getOrderById(report.orderId);
-    if (!order) {
-      showToast('未找到该报工关联的工单');
-      return;
-    }
-    if (report.revert) {
-      order.completedQty = report.revert.completedQty;
-      order.goodQty = report.revert.goodQty;
-      order.defectQty = report.revert.defectQty;
-      order.progress = report.revert.progress;
-      order.status = report.revert.status;
-    } else {
-      order.completedQty = Math.max(0, order.completedQty - report.output);
-      order.goodQty = Math.max(0, order.goodQty - report.goodQty);
-      order.defectQty = Math.max(0, order.defectQty - report.defectQty);
-      order.progress = order.planQty ? Math.min(100, Math.round((order.completedQty / order.planQty) * 100)) : 0;
-      order.status = order.completedQty >= order.planQty ? '已完成' : (order.completedQty > 0 ? '生产中' : '待开工');
-    }
-    order.lastUpdate = nowTime();
-    state.reports = state.reports.map((item) => (item.id === reportId ? { ...item, voided: true, voidedTime: nowTime() } : item));
-    reportDetailOrderId = order.id;
-    addTimeline(order.orderNo + ' 撤销报工 ' + report.output + ' 件，完成数回滚为 ' + order.completedQty);
-    commit('已撤销最近一条报工');
   }
 
   function bindQuality() {
@@ -1464,13 +1394,59 @@
     function updateEquipmentStatus(equipmentId, status, remark) {
       const equipment = getEquipmentById(equipmentId);
       if (!equipment) return;
+      const oldStatus = equipment.status;
       equipment.status = status;
       if (remark) equipment.remark = remark;
       if (status === '故障') equipment.oee = Math.max(40, equipment.oee - 18);
       if (status === '维护中') equipment.oee = Math.max(55, equipment.oee - 8);
       if (status === '运行中') equipment.oee = Math.min(96, equipment.oee + 4);
       if (status === '待机') equipment.oee = Math.max(70, equipment.oee - 3);
-      addTimeline(equipment.name + ' 状态更新为 ' + status);
+
+      if (status === '故障' || status === '维护中') {
+        const affectedOrders = state.orders.filter((o) => o.line === equipment.line && (o.status === '生产中' || o.status === '待开工'));
+        affectedOrders.forEach((order) => {
+          const exists = state.equipmentRisks.some((r) => r.equipmentId === equipmentId && r.orderId === order.id);
+          if (!exists) {
+            state.equipmentRisks.push({
+              id: generateId('RISK'),
+              equipmentId: equipmentId,
+              orderId: order.id,
+              reason: status,
+              time: nowTime()
+            });
+          }
+        });
+        if (affectedOrders.length > 0) {
+          addTimeline(equipment.name + ' ' + status + '，影响 ' + affectedOrders.length + ' 个工单');
+        } else {
+          addTimeline(equipment.name + ' 状态更新为 ' + status);
+        }
+        if (status === '故障') {
+          const hasOpenPlan = state.maintenancePlans.some((p) => p.equipmentId === equipmentId && (p.status === '待执行' || p.status === '执行中'));
+          if (!hasOpenPlan) {
+            state.maintenancePlans.unshift({
+              id: generateId('MT'),
+              equipmentId: equipmentId,
+              type: '故障维修',
+              planDate: '2026-06-14',
+              owner: equipment.owner,
+              status: '待执行'
+            });
+            addTimeline('自动创建 ' + equipment.name + ' 故障维修任务');
+          }
+        }
+      }
+
+      if ((oldStatus === '故障' || oldStatus === '维护中') && (status === '运行中' || status === '待机')) {
+        state.equipmentRisks = state.equipmentRisks.filter((r) => r.equipmentId !== equipmentId);
+        addTimeline(equipment.name + ' 恢复运行，风险解除');
+        state.maintenancePlans.forEach((plan) => {
+          if (plan.equipmentId === equipmentId && (plan.status === '待执行' || plan.status === '执行中')) {
+            plan.status = '已完成';
+          }
+        });
+      }
+
       commit(equipment.name + ' 已更新');
     }
 
@@ -1994,13 +1970,6 @@
         border-bottom: 1px solid #eef3f8;
         vertical-align: top;
       }
-      .voided-row td {
-        color: var(--subtle);
-        text-decoration: line-through;
-        background: #fbfdff;
-      }
-      .voided-row .badge { text-decoration: none; }
-      .report-summary { margin-bottom: 16px; }
       .batch-checkbox {
         width: 18px;
         height: 18px;
@@ -2122,6 +2091,67 @@
       .toast.show {
         opacity: 1;
         transform: translateY(0);
+      }
+      .risk-section {
+        margin-top: 16px;
+        padding: 14px;
+        border-radius: 14px;
+        background: #fef2f2;
+        border: 1px solid #fecaca;
+      }
+      .risk-section.warning {
+        background: #fffbeb;
+        border-color: #fde68a;
+      }
+      .risk-section-title {
+        font-weight: 700;
+        font-size: 13px;
+        color: var(--danger);
+        margin-bottom: 10px;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .risk-section.warning .risk-section-title {
+        color: var(--warning);
+      }
+      .risk-order-item {
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: rgba(255,255,255,0.7);
+        margin-bottom: 6px;
+        font-size: 13px;
+      }
+      .risk-order-item:last-child {
+        margin-bottom: 0;
+      }
+      .risk-banner {
+        padding: 10px 14px;
+        border-radius: 10px;
+        background: #fee2e2;
+        border: 1px solid #fecaca;
+        color: #b91c1c;
+        font-size: 12px;
+        font-weight: 600;
+        margin-bottom: 8px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .risk-banner.warning {
+        background: #fef3c7;
+        border-color: #fde68a;
+        color: #a16207;
+      }
+      .maintenance-badge {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 6px;
+        background: #dbeafe;
+        color: #1d4ed8;
+        font-size: 11px;
+        font-weight: 600;
+        margin-left: 6px;
       }
       @media (max-width: 1180px) {
         .app-shell,
