@@ -134,9 +134,9 @@
         { id: 'R-9003', time: '09:15', orderId: 'ORD-1001', output: 110, goodQty: 106, defectQty: 4, hours: 1, operator: '张晓峰', remark: '更换一批焊膏' }
       ],
       qualityRecords: [
-        { id: 'Q-7001', orderId: 'ORD-1001', type: '巡检', result: '合格', inspector: '李梦瑶', time: '10:10', remark: '锡点外观正常' },
-        { id: 'Q-7002', orderId: 'ORD-1002', type: '首检', result: '待复判', inspector: '高志峰', time: '09:40', remark: '扭矩值接近上限' },
-        { id: 'Q-7003', orderId: 'ORD-1003', type: '终检', result: '合格', inspector: '李梦瑶', time: '08:55', remark: '包装标签一致' }
+        { id: 'Q-7001', orderId: 'ORD-1001', type: '巡检', result: '合格', inspector: '李梦瑶', time: '10:10', remark: '锡点外观正常', handlingStatus: '', handler: '', conclusion: '', handledAt: '', andonId: '' },
+        { id: 'Q-7002', orderId: 'ORD-1002', type: '首检', result: '待复判', inspector: '高志峰', time: '09:40', remark: '扭矩值接近上限', handlingStatus: '待处理', handler: '', conclusion: '', handledAt: '', andonId: '' },
+        { id: 'Q-7003', orderId: 'ORD-1003', type: '终检', result: '合格', inspector: '李梦瑶', time: '08:55', remark: '包装标签一致', handlingStatus: '', handler: '', conclusion: '', handledAt: '', andonId: '' }
       ],
       equipment: [
         { id: 'EQ-301', name: '高速贴片机', line: 'SMT-01', status: '运行中', oee: 91, owner: '黄工', remark: '设备运行平稳' },
@@ -301,11 +301,27 @@
     return item.qty <= item.safetyStock ? '预警' : '正常';
   }
 
+  function isQualityAnomaly(record) {
+    return record.result === '待复判' || record.result === '不合格';
+  }
+
+  function isAnomalyOpen(record) {
+    return isQualityAnomaly(record) && record.handlingStatus !== '已关闭';
+  }
+
+  function getAnomalyRecords() {
+    return state.qualityRecords.filter(isQualityAnomaly);
+  }
+
+  function getOpenAnomalyRecords() {
+    return state.qualityRecords.filter(isAnomalyOpen);
+  }
+
   function getBadgeClass(status) {
-    if (['生产中', '运行中', '处理中', '执行中', '运输中', '在岗'].includes(status)) return 'running';
-    if (['已完成', '合格', '正常', '已下发', '已绑定', '已签收', '生效中', '有效'].includes(status)) return 'done';
-    if (['待开工', '待机', '待排产', '待执行', '待响应', '待出库', '待检'].includes(status)) return 'pending';
-    if (['维护中', '培训中', '换型中', '待复判', '让步接收', '待审批'].includes(status)) return 'warning';
+    if (['生产中', '运行中', '处理中', '执行中', '运输中', '在岗', '跟进中'].includes(status)) return 'running';
+    if (['已完成', '合格', '正常', '已下发', '已绑定', '已签收', '生效中', '有效', '已关闭'].includes(status)) return 'done';
+    if (['待开工', '待机', '待排产', '待执行', '待响应', '待出库', '待检', '待处理'].includes(status)) return 'pending';
+    if (['维护中', '培训中', '换型中', '待复判', '让步接收', '待审批', '复判中'].includes(status)) return 'warning';
     if (['故障', '不合格', '预警', '休假'].includes(status)) return 'danger';
     return 'idle';
   }
@@ -439,9 +455,10 @@
     });
 
     state.qualityRecords.forEach((item) => {
-      if (item.result !== '合格') {
+      if (item.result !== '合格' && isAnomalyOpen(item)) {
         const order = getOrderById(item.orderId);
-        alerts.push({ title: `${item.type} ${item.result}`, text: `${order ? order.orderNo : item.orderId} 需质量复核`, level: item.result === '不合格' ? 'danger' : 'warning' });
+        const statusLabel = item.handlingStatus || '待处理';
+        alerts.push({ title: `${item.type} ${item.result}（${statusLabel}）`, text: `${order ? order.orderNo : item.orderId} 需质量复核${item.handler ? '，责任人：' + item.handler : ''}`, level: item.result === '不合格' ? 'danger' : 'warning' });
       }
     });
 
@@ -736,7 +753,7 @@
   }
 
   function renderQuality() {
-    const rows = state.qualityRecords.slice(0, 10).map((item) => {
+    const allRows = state.qualityRecords.slice(0, 10).map((item) => {
       const order = getOrderById(item.orderId);
       return `
         <tr>
@@ -746,31 +763,92 @@
           <td>${badge(item.result)}</td>
           <td>${e(item.inspector)}</td>
           <td>${e(item.time)}</td>
+          <td>${isQualityAnomaly(item) ? badge(item.handlingStatus || '待处理') : '<span style="color:var(--subtle)">—</span>'}</td>
         </tr>
       `;
     }).join('');
 
-    return twoColumn(
-      sectionCard(
-        '质检记录',
-        '首检、巡检、终检统一展示',
-        `<div class="table-wrap"><table><thead><tr><th>检验单号</th><th>工单</th><th>类型</th><th>结果</th><th>检验员</th><th>时间</th></tr></thead><tbody>${rows}</tbody></table></div>`
-      ),
-      sectionCard(
-        '新增质检',
-        '不合格将自动进入异常流程关注',
+    const anomalyRecords = getAnomalyRecords();
+    const openCount = getOpenAnomalyRecords().length;
+    const closedCount = anomalyRecords.length - openCount;
+
+    const anomalyCards = anomalyRecords.length ? anomalyRecords.slice(0, 8).map((item) => {
+      const order = getOrderById(item.orderId);
+      const isOpen = isAnomalyOpen(item);
+      const andon = item.andonId ? state.andons.find((a) => a.id === item.andonId) : null;
+      return `
+        <div class="list-card" style="${isOpen ? '' : 'opacity:0.6;'}">
+          <div class="list-top">
+            <div>
+              <strong>${e(item.id)} · ${e(item.type)}</strong>
+              <small>${e(order ? order.orderNo : item.orderId)} · ${e(item.inspector)} · ${e(item.time)}</small>
+            </div>
+            ${badge(item.result)}
+          </div>
+          <div style="margin:8px 0;padding:10px 14px;background:#f8fbff;border-radius:12px;border:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span style="color:var(--subtle);font-size:13px;">处理状态</span>
+              <div style="display:flex;gap:6px;align-items:center;">
+                ${badge(item.handlingStatus || '待处理')}
+                ${andon ? badge('安灯 ' + andon.status) : ''}
+              </div>
+            </div>
+            ${item.handler ? `<div style="display:flex;justify-content:space-between;margin-top:6px;"><span style="color:var(--subtle);font-size:13px;">责任人</span><span style="font-size:13px;">${e(item.handler)}</span></div>` : ''}
+            ${item.conclusion ? `<div style="display:flex;justify-content:space-between;margin-top:6px;"><span style="color:var(--subtle);font-size:13px;">处理结论</span><span style="font-size:13px;">${e(item.conclusion)}</span></div>` : ''}
+            ${item.handledAt ? `<div style="display:flex;justify-content:space-between;margin-top:6px;"><span style="color:var(--subtle);font-size:13px;">处理时间</span><span style="font-size:13px;">${e(item.handledAt)}</span></div>` : ''}
+            <div style="margin-top:6px;font-size:13px;color:var(--subtle);">说明：${e(item.remark || '无')}</div>
+          </div>
+          ${isOpen ? `
+            <div class="table-actions">
+              <button class="small-btn" data-quality-action="handle" data-id="${item.id}">处理异常</button>
+              <button class="small-btn" data-quality-action="escalate" data-id="${item.id}" ${item.andonId ? 'disabled' : ''}>升级安灯</button>
+              <button class="small-btn" data-quality-action="close" data-id="${item.id}">关闭异常</button>
+            </div>
+          ` : `<div style="font-size:12px;color:var(--success);font-weight:700;margin-top:4px;">✓ 异常已关闭</div>`}
+        </div>
+      `;
+    }).join('') : '<div class="empty">暂无异常记录，所有质检结果正常</div>';
+
+    const anomalySummary = `
+      <div class="stats-grid" style="grid-template-columns:repeat(3,minmax(0,1fr));margin-bottom:16px;">
+        <div class="metric-card"><small>异常总数</small><strong>${anomalyRecords.length}</strong><span>含待复判与不合格</span></div>
+        <div class="metric-card"><small>待处理</small><strong style="color:var(--danger);">${openCount}</strong><span>需及时跟进闭环</span></div>
+        <div class="metric-card"><small>已关闭</small><strong style="color:var(--success);">${closedCount}</strong><span>异常已完成处理</span></div>
+      </div>
+    `;
+
+    return `
+      ${twoColumn(
+        sectionCard(
+          '质检记录',
+          '首检、巡检、终检统一展示',
+          `<div class="table-wrap"><table><thead><tr><th>检验单号</th><th>工单</th><th>类型</th><th>结果</th><th>检验员</th><th>时间</th><th>异常状态</th></tr></thead><tbody>${allRows}</tbody></table></div>`
+        ),
+        sectionCard(
+          '新增质检',
+          '不合格将自动进入异常流程关注',
+          `
+            <form id="qualityForm" class="form-grid">
+              <div class="field"><label>关联工单</label><select name="orderId">${optionsFromOrders(state.orders[0]?.id)}</select></div>
+              <div class="field"><label>检验类型</label><select name="type"><option value="首检">首检</option><option value="巡检">巡检</option><option value="终检">终检</option></select></div>
+              <div class="field"><label>检验结果</label><select name="result"><option value="合格">合格</option><option value="待复判">待复判</option><option value="不合格">不合格</option></select></div>
+              <div class="field"><label>检验员</label><input name="inspector" type="text" value="李梦瑶"></div>
+              <div class="field full"><label>检验说明</label><textarea name="remark" placeholder="填写抽检项、缺陷描述或处理意见"></textarea></div>
+              <div class="full button-row"><button class="primary-btn" type="submit">提交质检</button></div>
+            </form>
+          `
+        )
+      )}
+      ${sectionCard(
+        '异常闭环管理',
+        '待复判和不合格记录在此跟踪处理，升级安灯并同步首页看板',
         `
-          <form id="qualityForm" class="form-grid">
-            <div class="field"><label>关联工单</label><select name="orderId">${optionsFromOrders(state.orders[0]?.id)}</select></div>
-            <div class="field"><label>检验类型</label><select name="type"><option value="首检">首检</option><option value="巡检">巡检</option><option value="终检">终检</option></select></div>
-            <div class="field"><label>检验结果</label><select name="result"><option value="合格">合格</option><option value="待复判">待复判</option><option value="不合格">不合格</option></select></div>
-            <div class="field"><label>检验员</label><input name="inspector" type="text" value="李梦瑶"></div>
-            <div class="field full"><label>检验说明</label><textarea name="remark" placeholder="填写抽检项、缺陷描述或处理意见"></textarea></div>
-            <div class="full button-row"><button class="primary-btn" type="submit">提交质检</button></div>
-          </form>
-        `
-      )
-    );
+          ${anomalySummary}
+          <div class="stack-list">${anomalyCards}</div>
+        `,
+        `<a class="ghost-link" href="andon.html">查看安灯中心</a>`
+      )}
+    `;
   }
 
   function renderEquipment() {
@@ -1439,22 +1517,143 @@
 
   function bindQuality() {
     const form = document.getElementById('qualityForm');
+    const content = document.getElementById('pageContent');
+
     form?.addEventListener('submit', (event) => {
       event.preventDefault();
       const formData = new FormData(form);
       const order = getOrderById(String(formData.get('orderId') || ''));
+      const result = formData.get('result') || '合格';
+      const isAnomaly = result === '待复判' || result === '不合格';
       state.qualityRecords.unshift({
         id: generateId('Q'),
         orderId: formData.get('orderId'),
         type: formData.get('type') || '巡检',
-        result: formData.get('result') || '合格',
+        result,
         inspector: formData.get('inspector') || '未填写',
         time: nowTime(),
-        remark: formData.get('remark') || ''
+        remark: formData.get('remark') || '',
+        handlingStatus: isAnomaly ? '待处理' : '',
+        handler: '',
+        conclusion: '',
+        handledAt: '',
+        andonId: ''
       });
-      addTimeline((order ? order.orderNo : '工单') + ' 新增质检记录');
+      addTimeline((order ? order.orderNo : '工单') + ' 新增质检记录' + (isAnomaly ? '，结果异常需关注' : ''));
       commit('质检记录已提交');
     });
+
+    content?.addEventListener('click', (event) => {
+      const button = event.target.closest('button[data-quality-action]');
+      if (!button) return;
+      const action = button.dataset.qualityAction;
+      const recordId = button.dataset.id;
+      const record = state.qualityRecords.find((item) => item.id === recordId);
+      if (!record) return;
+
+      if (action === 'handle') {
+        showQualityHandleDialog(record);
+      }
+
+      if (action === 'escalate') {
+        escalateToAndon(record);
+      }
+
+      if (action === 'close') {
+        closeAnomaly(record);
+      }
+    });
+  }
+
+  function showQualityHandleDialog(record) {
+    const order = getOrderById(record.orderId);
+    const existing = document.getElementById('qualityHandleOverlay');
+    if (existing) existing.remove();
+
+    const overlay = document.createElement('div');
+    overlay.id = 'qualityHandleOverlay';
+    overlay.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,0.4);display:flex;align-items:center;justify-content:center;z-index:1000;';
+    overlay.innerHTML = `
+      <div style="background:#fff;border-radius:18px;padding:24px;width:440px;max-width:90vw;box-shadow:var(--shadow);">
+        <h3 style="margin:0 0 4px;">处理异常 · ${e(record.id)}</h3>
+        <small style="color:var(--subtle);">${e(order ? order.orderNo : record.orderId)} · ${e(record.type)} · ${e(record.result)}</small>
+        <form id="qualityHandleForm" style="display:grid;gap:14px;margin-top:18px;">
+          <div class="field"><label>责任人</label><input name="handler" type="text" value="${e(record.handler || '')}" placeholder="如 质量工程师-李梦瑶"></div>
+          <div class="field"><label>处理进度</label><select name="handlingStatus">
+            <option value="跟进中" ${record.handlingStatus === '跟进中' ? 'selected' : ''}>跟进中</option>
+            <option value="复判中" ${record.handlingStatus === '复判中' ? 'selected' : ''}>复判中</option>
+            <option value="已关闭" ${record.handlingStatus === '已关闭' ? 'selected' : ''}>已关闭</option>
+          </select></div>
+          <div class="field"><label>处理结论</label><textarea name="conclusion" placeholder="填写排查结论、处理措施或复判结果">${e(record.conclusion || '')}</textarea></div>
+          <div class="button-row" style="justify-content:flex-end;">
+            <button type="button" class="ghost-btn" id="qualityHandleCancel">取消</button>
+            <button type="submit" class="primary-btn">保存处理</button>
+          </div>
+        </form>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+
+    document.getElementById('qualityHandleCancel').addEventListener('click', () => overlay.remove());
+    overlay.addEventListener('click', (event) => { if (event.target === overlay) overlay.remove(); });
+
+    document.getElementById('qualityHandleForm').addEventListener('submit', (event) => {
+      event.preventDefault();
+      const formData = new FormData(event.target);
+      const newStatus = formData.get('handlingStatus') || '跟进中';
+      record.handler = formData.get('handler') || '';
+      record.handlingStatus = newStatus;
+      record.conclusion = formData.get('conclusion') || '';
+      record.handledAt = nowTime();
+      const orderLabel = order ? order.orderNo : record.orderId;
+      addTimeline(orderLabel + ' 异常 ' + record.id + ' 已处理（' + newStatus + '）');
+      if (newStatus === '已关闭') {
+        addTimeline(orderLabel + ' 异常 ' + record.id + ' 已关闭闭环');
+      }
+      overlay.remove();
+      commit('异常处理已保存');
+    });
+  }
+
+  function escalateToAndon(record) {
+    if (record.andonId) {
+      showToast('该异常已关联安灯 ' + record.andonId);
+      return;
+    }
+    const order = getOrderById(record.orderId);
+    const line = order ? order.line : 'SMT-01';
+    const andonId = generateId('AND');
+    state.andons.unshift({
+      id: andonId,
+      line,
+      type: '质量异常',
+      owner: record.handler || record.inspector || '待分配',
+      status: '待响应',
+      time: nowTime(),
+      remark: '由质检异常 ' + record.id + ' 升级：' + (record.remark || record.conclusion || '质量异常')
+    });
+    record.andonId = andonId;
+    record.handlingStatus = record.handlingStatus || '跟进中';
+    record.handledAt = record.handledAt || nowTime();
+    addTimeline((order ? order.orderNo : '工单') + ' 质检异常 ' + record.id + ' 已升级安灯 ' + andonId);
+    commit('已升级至安灯中心');
+  }
+
+  function closeAnomaly(record) {
+    const order = getOrderById(record.orderId);
+    record.handlingStatus = '已关闭';
+    record.handledAt = nowTime();
+    if (!record.conclusion) {
+      record.conclusion = '人工确认关闭';
+    }
+    if (record.andonId) {
+      const andon = state.andons.find((a) => a.id === record.andonId);
+      if (andon && andon.status !== '处理中') {
+        andon.status = '处理中';
+      }
+    }
+    addTimeline((order ? order.orderNo : '工单') + ' 异常 ' + record.id + ' 已关闭闭环');
+    commit('异常已关闭');
   }
 
   function bindEquipment() {
