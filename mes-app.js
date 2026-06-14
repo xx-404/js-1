@@ -1719,6 +1719,7 @@
       const orderLabel = order ? order.orderNo : record.orderId;
       addTimeline(orderLabel + ' 异常 ' + record.id + ' 已处理（' + newStatus + '）');
       if (newStatus === '已关闭') {
+        closeLinkedAndon(record);
         addTimeline(orderLabel + ' 异常 ' + record.id + ' 已关闭闭环');
       }
       overlay.remove();
@@ -1762,14 +1763,20 @@
     if (!record.conclusion) {
       record.conclusion = '人工确认关闭';
     }
-    if (record.andonId) {
-      const andon = state.andons.find((a) => a.id === record.andonId);
-      if (andon && andon.status !== '处理中') {
-        andon.status = '处理中';
-      }
-    }
+    closeLinkedAndon(record);
     addTimeline((order ? order.orderNo : '工单') + ' 异常 ' + record.id + ' 已关闭闭环');
     commit('异常已关闭');
+  }
+
+  function closeLinkedAndon(record) {
+    if (!record.andonId) return;
+    const andon = state.andons.find((a) => a.id === record.andonId);
+    if (!andon || andon.status === '已关闭') return;
+    andon.status = '已关闭';
+    andon.closedAt = nowTime();
+    if (!Array.isArray(andon.responseLog)) andon.responseLog = [];
+    andon.responseLog.unshift({ time: nowTime(), action: '关闭', operator: '系统', note: '质检异常 ' + record.id + ' 关闭，安灯同步闭环' });
+    addTimeline(andon.line + ' 安灯 ' + andon.id + ' 随质检异常 ' + record.id + ' 同步关闭');
   }
 
   function bindEquipment() {
